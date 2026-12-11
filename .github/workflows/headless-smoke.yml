@@ -1,0 +1,164 @@
+name: Headless REA smoke (Ghidra)
+
+# Installs REA and a checksum-pinned Ghidra on a GitHub-hosted runner, builds a
+# small stripped binary, then reverse engineers it headless (no display):
+# strings -> cross-references -> decompilation -> a keygen written from the
+# pseudocode that the binary must accept. Also checks the MCP server over stdio.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [headless-smoke]
+
+permissions:
+  contents: read
+
+env:
+  HUSKY: "0"
+  CI: "1"
+  GHIDRA_RELEASE_URL: https://github.com/NationalSecurityAgency/ghidra/releases/download/Ghidra_12.1.4_build/ghidra_12.1.4_PUBLIC_20260921.zip
+  GHIDRA_RELEASE_SHA256: ddac49f903da9d5bac833e5cc79395098b9c33cfd3279be5f31bd00387d2d4db
+
+jobs:
+  headless:
+    name: Headless REA + Ghidra reverse-engineering smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: .nvmrc
+      - name: Install dependencies
+        run: npm ci
+      - name: Build REA
+        run: npm run build:cached
+      - name: Acquire checksum-verified Ghidra and select JDK 21
+        shell: bash
+        run: |
+          ghidra_root="${RUNNER_TEMP}/rea-ghidra"
+          mkdir -p "${ghidra_root}"
+          curl -fsSL --retry 3 -o "${ghidra_root}/ghidra.zip" "${GHIDRA_RELEASE_URL}"
+          echo "${GHIDRA_RELEASE_SHA256}  ${ghidra_root}/ghidra.zip" | sha256sum -c -
+          unzip -q "${ghidra_root}/ghidra.zip" -d "${ghidra_root}"
+          rm "${ghidra_root}/ghidra.zip"
+          properties="$(find "${ghidra_root}" -path '*/Ghidra/application.properties' -print -quit)"
+          test -n "${properties}"
+          echo "GHIDRA_INSTALL_DIR=$(dirname "$(dirname "${properties}")")" >> "${GITHUB_ENV}"
+          # The runner image ships JDK 21 as JAVA_HOME_21_X64.
+          test -n "${JAVA_HOME_21_X64}"
+          echo "JAVA_HOME=${JAVA_HOME_21_X64}" >> "${GITHUB_ENV}"
+          echo "${JAVA_HOME_21_X64}/bin" >> "${GITHUB_PATH}"
+      - name: Build the sample target (stripped ELF)
+        shell: bash
+        run: |
+          mkdir -p "${RUNNER_TEMP}/target"
+          cat > "${RUNNER_TEMP}/target/crackme.c" <<'C'
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <stdint.h>
+
+          static uint32_t mix(uint32_t h, unsigned char c) {
+              h ^= c;
+              h = (h << 5) | (h >> 27);
+              h *= 0x9E3779B1u;
+              return h;
+          }
+
+          static int validate(const char *key) {
+              uint32_t h = 0x811C9DC5u;
+              if (strlen(key) != 9 || key[4] != '-')
+                  return 0;
+              for (int i = 0; i < 4; i++)
+                  h = mix(h, (unsigned char)key[i]);
+              return (h & 0xFFFFu) == (uint32_t)strtoul(key + 5, NULL, 16);
+          }
+
+          int main(int argc, char **argv) {
+              if (argc < 2) {
+                  puts("usage: crackme <XXXX-HHHH>");
+                  return 2;
+              }
+              if (validate(argv[1])) {
+                  puts("License OK: welcome.");
+                  return 0;
+              }
+              puts("Invalid license.");
+              return 1;
+          }
+          C
+          gcc -O1 -fno-stack-protector -no-pie -s -o "${RUNNER_TEMP}/target/crackme" "${RUNNER_TEMP}/target/crackme.c"
+          file "${RUNNER_TEMP}/target/crackme"
+      - name: Doctor (Ghidra provider)
+        shell: bash
+        run: |
+          node scripts/rea.mjs doctor --provider ghidra | tee "${RUNNER_TEMP}/doctor.txt"
+          grep -q '^healthy: true' "${RUNNER_TEMP}/doctor.txt"
+      - name: Reverse engineer the target headless
+        shell: bash
+        run: |
+          set -euo pipefail
+          target="${RUNNER_TEMP}/target/crackme"
+          out="${RUNNER_TEMP}/rea-out"
+          mkdir -p "${out}"
+          unset DISPLAY
+
+          node scripts/rea.mjs analyze "${target}" --provider ghidra --format json > "${out}/analyze.json"
+          node scripts/rea.mjs search "${target}" --pattern 'License OK' --provider ghidra --format json > "${out}/search.json"
+          string_addr="$(python3 -I -c "import json,sys; r=json.load(open(sys.argv[1]))['normalized_result']; print(r[0]['address'])" "${out}/search.json")"
+          echo "success string at ${string_addr}"
+
+          node scripts/rea.mjs xrefs "${target}" "${string_addr}" --provider ghidra --format json > "${out}/xrefs.json"
+          code_addr="$(python3 -I -c "import json,sys; r=json.load(open(sys.argv[1]))['normalized_result']; print(r[0])" "${out}/xrefs.json")"
+          echo "referenced from code at ${code_addr}"
+
+          node scripts/rea.mjs decompile "${target}" "${code_addr}" --provider ghidra --format json > "${out}/decompile.json"
+          python3 -I -c "import json,sys; print(json.load(open(sys.argv[1]))['normalized_result'])" "${out}/decompile.json" | tee "${out}/pseudocode.c"
+
+          # The recovered pseudocode must expose the hash seed and multiplier.
+          grep -q '0x811c9dc5' "${out}/pseudocode.c"
+          grep -q -- '-0x61c8864f' "${out}/pseudocode.c"
+
+          # Keygen written only from that pseudocode; the real binary must accept it.
+          cat > "${out}/keygen.py" <<'PY'
+          import sys
+          M = 0xFFFFFFFF
+          h = 0x811C9DC5
+          for b in sys.argv[1].encode():
+              h = ((((b ^ h) << 5) & M) | (h >> 0x1B)) * 0x9E3779B1 & M
+          print(f"{sys.argv[1]}-{h & 0xFFFF:04X}")
+          PY
+          key="$(python3 -I "${out}/keygen.py" REA1)"
+          echo "keygen produced ${key}"
+          "${target}" "${key}" | grep -q 'License OK'
+          if "${target}" REA1-0000 | grep -q 'License OK'; then echo "wrong key accepted"; exit 1; fi
+          echo "headless reverse engineering OK"
+      - name: MCP server handshake over stdio
+        shell: bash
+        run: |
+          cat > "${RUNNER_TEMP}/mcp-probe.mjs" <<'JS'
+          import { spawn } from "node:child_process";
+          const root = process.argv[2];
+          const p = spawn("node", [`${root}/scripts/rea.mjs`, "mcp"], { cwd: root, env: { ...process.env, DISPLAY: "" }, stdio: ["pipe", "pipe", "inherit"] });
+          let buf = ""; const pending = new Map(); let id = 0;
+          p.stdout.on("data", (d) => { buf += d; let i; while ((i = buf.indexOf("\n")) >= 0) { const l = buf.slice(0, i); buf = buf.slice(i + 1); try { const m = JSON.parse(l); if (m.id && pending.has(m.id)) { pending.get(m.id)(m); pending.delete(m.id); } } catch {} } });
+          const rpc = (method, params) => new Promise((res, rej) => { const i = ++id; const t = setTimeout(() => rej(new Error("timeout " + method)), 30000); pending.set(i, (m) => { clearTimeout(t); res(m); }); p.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: i, method, params }) + "\n"); });
+          try {
+            const init = await rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "smoke", version: "0" } });
+            p.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n");
+            const tools = await rpc("tools/list", {});
+            const n = (tools.result?.tools ?? []).length;
+            console.log(`server=${JSON.stringify(init.result?.serverInfo)} tools=${n}`);
+            if (n < 100) throw new Error(`unexpectedly few tools: ${n}`);
+            p.kill(); process.exit(0);
+          } catch (e) { console.error(e.message); p.kill(); process.exit(1); }
+          JS
+          node "${RUNNER_TEMP}/mcp-probe.mjs" "${GITHUB_WORKSPACE}"
+      - name: Upload analysis output
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: rea-headless-output
+          path: ${{ runner.temp }}/rea-out/
+          if-no-files-found: warn
